@@ -7,6 +7,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("LARP_HOOK_CATCH", "1"),
     ("LARP_INTERP_HIGH_HALF", "1"),
     ("LARP_MESH_EXACT", "1"),
+    ("LARP_ONE_MAKER", "1"),
     ("LARP_RECSET_GUARD", "1"),
     ("LARP_WEATHER_FIX", "1"),
 ];

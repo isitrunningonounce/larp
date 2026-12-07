@@ -4536,6 +4536,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // The fed heap serializes its own maker in fed_for.
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |object| Arc::as_ptr(object) as usize);
+            match one_maker::turn((key.0, seen.end, object, seen.in_class)) {
+                one_maker::Turn::Make(maker) => maker,
+                one_maker::Turn::Retry => continue 'ask,
+            }
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4951,6 +4961,8 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+mod one_maker;
 
 #[cfg(test)]
 mod tests {
