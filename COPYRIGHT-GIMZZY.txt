@@ -1,0 +1,21 @@
+larp - GIMZZY build
+
+Modifications Copyright (C) 2026 GIMZZY.
+GIMZZY's modifications are licensed under the GNU General Public License,
+version 3 or (at your option) any later version, the same license as larp.
+
+This program is based on larp. Copyright in larp stays with its authors and
+contributors (see README.md in the source). Parts are ported from Darner
+(GPL-3.0): frame generation through NVIDIA Streamline, keyboard button
+prompts and mouse look. Files carry notes where this applies.
+
+Modified 2026-12-05: audio fix, 1440p and water fixes, Streamline frame
+generation, MFG Unlocker loading, keyboard prompts and mouse look, a pass that
+keeps unmoved pixels in generated frames, window title, logging.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License (LICENSE).
+
+No game files are included. This project is not affiliated with or endorsed by
+the game's publisher, Microsoft, NVIDIA, AMD or Intel.
