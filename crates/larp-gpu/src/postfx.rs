@@ -133,12 +133,23 @@ fn number(name: &str, text: Option<&str>, range: std::ops::RangeInclusive<f32>, 
 /// The settings from the variables `var` gives.
 fn parse(var: impl Fn(&str) -> Option<String>) -> Settings {
     let get = |name: &str, range, default| number(name, var(name).as_deref(), range, default);
+    let mut balance = DEFAULT.balance;
+    if let Some(text) = var("LARP_VIBRANCE_BALANCE").filter(|t| !t.trim().is_empty()) {
+        let parts: Vec<&str> = text.split(',').collect();
+        if parts.len() == 3 {
+            for (b, part) in balance.iter_mut().zip(parts) {
+                *b = number("LARP_VIBRANCE_BALANCE", Some(part), 0.0..=4.0, 1.0);
+            }
+        } else {
+            tracing::warn!("LARP_VIBRANCE_BALANCE={text}: takes r,g,b; 1,1,1 is used");
+        }
+    }
     Settings {
         sharpen: get("LARP_LUMASHARPEN", 0.0..=3.0, DEFAULT.sharpen),
         // (0 would sharpen nothing: the least taken is a thousandth)
         clamp: get("LARP_LUMASHARPEN_CLAMP", 0.001..=1.0, DEFAULT.clamp),
-        vibrance: DEFAULT.vibrance,
-        balance: DEFAULT.balance,
+        vibrance: get("LARP_VIBRANCE", -1.0..=1.0, DEFAULT.vibrance),
+        balance,
     }
 }
 
@@ -572,6 +583,32 @@ mod tests {
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[test]
+    fn settings_default_off() {
+        let s = parse(env(&[]));
+        assert_eq!(s, DEFAULT);
+        assert!(!s.on());
+        assert!(!parse(env(&[("LARP_LUMASHARPEN", "0"), ("LARP_VIBRANCE", "0")])).on());
+    }
+
+    #[test]
+    fn settings_parse_and_clamp() {
+        let s = parse(env(&[
+            ("LARP_LUMASHARPEN", " 1.5 "),
+            ("LARP_LUMASHARPEN_CLAMP", "0.05"),
+            ("LARP_VIBRANCE", "-0.25"),
+            ("LARP_VIBRANCE_BALANCE", "1,0.5,2"),
+        ]));
+        assert_eq!(s, Settings { sharpen: 1.5, clamp: 0.05, vibrance: -0.25, balance: [1.0, 0.5, 2.0] });
+        assert!(s.on());
+        let s = parse(env(&[("LARP_LUMASHARPEN", "9"), ("LARP_VIBRANCE", "-3"), ("LARP_LUMASHARPEN_CLAMP", "0")]));
+        assert_eq!((s.sharpen, s.vibrance, s.clamp), (3.0, -1.0, 0.001));
+        let s = parse(env(&[("LARP_LUMASHARPEN", "lots"), ("LARP_VIBRANCE", "NaN"), ("LARP_VIBRANCE_BALANCE", "1,2")]));
+        assert_eq!(s, DEFAULT);
+        assert!(parse(env(&[("LARP_VIBRANCE", "0.3")])).on(), "vibrance alone runs the pass");
+        assert!(parse(env(&[("LARP_LUMASHARPEN", "0.6")])).on(), "luma sharpening alone runs the pass");
     }
 
     #[test]
