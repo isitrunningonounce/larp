@@ -109,6 +109,7 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+mod meshexact;
 mod made;
 mod own_bits;
 mod rect;

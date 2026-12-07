@@ -571,6 +571,8 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    mesh_plan: Option<super::meshexact::Plan>,
+    mesh_counts: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -2918,7 +2920,15 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let mut mesh_plan = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            static MESH_EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *MESH_EXACT.get_or_init(|| {
+                std::env::var("LARP_MESH_EXACT").ok().is_some_and(|value| matches!(value.trim(), "1" | "on"))
+            }) && !super::meshexact::baseline_output_refused(super::by_hash::current_hash()) {
+                let exports = x.io.exports.iter().map(|export| export.site.0).collect();
+                mesh_plan = super::meshexact::plan(p, &exports, GS_ALLOC_REQ).ok();
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3050,6 +3060,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_plan,
+            mesh_counts: None,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -3793,6 +3805,9 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.emit_mesh_counts();
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -6333,14 +6348,43 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        let e = self.s.entry;
+        if self.mesh_plan.is_some() && !fits(mesh) {
+            self.mesh_plan = None;
+        }
+        self.mesh_plan = self.mesh_plan.filter(|plan| {
+            self.inner[plan.block].is_none() && self.all_lanes(plan.block)
+        });
+        if self.mesh_plan.is_none() {
+            let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
+            self.s.op(self.s.entry, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
+            self.mesh_pre_cull(mesh, p, false);
+        }
+        Ok(())
+    }
+
+    fn emit_mesh_counts(&mut self) {
+        let plan = self.mesh_plan.expect("checked at the block exit");
+        let mesh = self.s.mesh.expect("mesh count plan");
+        let (max_v, max_p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
+        let c = self.cur;
+        let (v, p) = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
+            (Ok(v), Ok(p)) => {
+                let v_fits = self.s.m.cmp(c, pred::IULT, v, max_v);
+                let p_fits = self.s.m.cmp(c, pred::IULT, p, max_p);
+                let v = self.s.m.select(c, v_fits, v, max_v);
+                let p = self.s.m.select(c, p_fits, p, max_p);
+                self.mesh_counts = Some((v, p));
+                (v, p)
+            }
+            _ => (max_v, max_p),
+        };
+        self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
+        self.mesh_pre_cull(mesh, p, self.mesh_counts.is_some());
+    }
+
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, dynamic: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6356,7 +6400,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (dynamic || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6369,7 +6413,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -14514,6 +14557,8 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            let limit = self.mesh_counts.map(|(v, p)| if primitive { p } else { v });
+            let mesh_guard = self.mesh_output_guard(flat, mesh_guard, limit);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -14574,6 +14619,15 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn mesh_output_guard(&mut self, flat: V, guard: Option<V>, limit: Option<V>) -> Option<V> {
+        let Some(limit) = limit else { return guard };
+        let inside = self.s.m.cmp(self.cur, pred::IULT, flat, limit);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+            None => inside,
+        })
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
@@ -14595,6 +14649,7 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        let guard = self.mesh_output_guard(flat, guard, self.mesh_counts.map(|(_, p)| p));
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -14614,6 +14669,10 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            if let Some((v, _)) = self.mesh_counts {
+                let past = self.s.m.cmp(c, pred::IUGE, i, v);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
