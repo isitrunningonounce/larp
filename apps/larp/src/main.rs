@@ -19,6 +19,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod weather;
+mod effects;
 mod shader;
 mod subrender;
 mod translate;

@@ -272,6 +272,9 @@ pub fn run(
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     crate::weather::install(&hash, image.base())?;
+    if larp_game::hooks::hooks(&hash).is_some() {
+        crate::effects::install(image.base(), image.info().size_of_image as usize);
+    }
     // SAFETY: the title image is mapped and its threads have yet to start.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize,
         larp_game::hooks::hooks(&hash).is_some()) };
