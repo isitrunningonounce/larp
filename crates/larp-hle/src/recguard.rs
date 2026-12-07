@@ -352,7 +352,7 @@ unsafe extern "C" fn e_pusher(regs: *mut Regs) {
     // SAFETY: the thunk's registers.
     let (c, ret, ret_slot) = unsafe { ((*regs).rcx, (*regs).ret, (&raw const (*regs).ret) as u64) };
     // Our part: observe, and decide (nothing of the title's runs in here).
-    let plan = (|| {
+    let plan = crate::hookguard::guard("recset guard: pusher entry", || {
         PUSHES.fetch_add(1, Relaxed);
         if c == 0 || c & 7 != 0 || c >= 1 << 47 {
             return None;
@@ -367,7 +367,7 @@ unsafe extern "C" fn e_pusher(regs: *mut Regs) {
         } else {
             None
         }
-    })();
+    });
     if let Some(plan) = plan {
         // The title's own kill and compact, outside the catch.
         let _ = BUSY.try_with(|b| b.set(true));
@@ -382,8 +382,10 @@ unsafe extern "C" fn e_pusher(regs: *mut Regs) {
         // SAFETY: as above.
         unsafe { compact_fn(c) };
         let _ = BUSY.try_with(|b| b.set(false));
-        // SAFETY: as above.
-        unsafe { acted(c, &plan) };
+        crate::hookguard::guard("recset guard: after compact", || {
+            // SAFETY: as above.
+            unsafe { acted(c, &plan) }
+        });
     }
     TICKS.fetch_add(tsc().wrapping_sub(t0), Relaxed);
 }
