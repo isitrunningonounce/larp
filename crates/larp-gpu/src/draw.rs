@@ -3870,6 +3870,7 @@ impl State {
         }
         picks.seq = seq;
         picks.ended = ended;
+        let first_pass = picks.passes == 0;
         picks.passes += 1;
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
@@ -4024,6 +4025,9 @@ impl State {
                 }
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        if first_pass && started.elapsed().as_millis() >= 30 {
+            crate::HEAVY_SCENE_SEEN.store(true, Ordering::Relaxed);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

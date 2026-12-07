@@ -33,6 +33,8 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+/// A costly first descriptor sweep marks the scene for DirectStorage prefetch.
+pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

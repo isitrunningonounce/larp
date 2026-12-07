@@ -308,5 +308,8 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+        if let Some(line) = super::super::prefetch::line() {
+            tracing::info!("{line}");
+        }
     }
 }
