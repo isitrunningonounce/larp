@@ -37,6 +37,9 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
+        if let Some(folder) = LOG.get().and_then(|file| file.parent()) {
+            crate::crash_dump::prepare(folder);
+        }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
@@ -408,6 +411,15 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if crate::crash_dump::requested() {
+        // SAFETY: the unhandled-exception filter supplied these pointers.
+        let line = match unsafe { crate::crash_dump::write(info) } {
+            Ok((path, size)) => format!("crash dump: {} ({size} bytes)", path.display()),
+            Err(error) => format!("crash dump: {error}"),
+        };
+        eprintln!("{line}");
+        append_to_log(&line);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
