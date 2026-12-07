@@ -1808,18 +1808,44 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
+    let mode = merge::mode();
+    let merged = match mode {
+        merge::Mode::Live | merge::Mode::Verify => true,
+        merge::Mode::Ab => number.is_multiple_of(2),
+        merge::Mode::Off | merge::Mode::Report => false,
+    };
+    let plan = (merged || mode == merge::Mode::Report).then(|| merge::plan(&queued, &buffer));
+    if let Some(plan) = &plan {
+        tracing::debug!(queued = queued.len(), surviving = plan.kept, surviving_bytes = plan.kept_bytes,
+            pieces = plan.pieces.len(), "heap feed merge plan");
+    }
+    let plan = plan.filter(|plan| {
+        if mode == merge::Mode::Verify {
+            let check = merge::check(&queued, plan);
+            if check.not_covered | check.not_last | check.overlapping | check.extra != 0 {
+                tracing::error!(check.not_covered, check.not_last, check.overlapping, check.extra,
+                    "heap feed: rejected the merge plan");
+                return false;
+            }
+        }
+        merged
+    });
+    if let Some(plan) = plan {
+        host.copy_send_refs(number, &plan.pieces);
+    } else {
+        let copies: Vec<CopyRef<'_>> = queued
+            .iter()
+            .map(|q| CopyRef {
+                class: CopyClass::Heap,
+                to: &buffer,
+                from: &q.buffer,
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect();
+        host.copy_send_refs(number, &copies);
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
@@ -2164,3 +2190,5 @@ mod tests {
         );
     }
 }
+
+mod merge;
