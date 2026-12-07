@@ -12661,7 +12661,24 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    static INTERP_HIGH_HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *INTERP_HIGH_HALF.get_or_init(|| {
+                        std::env::var("LARP_INTERP_HIGH_HALF").ok().is_some_and(|value| matches!(value.trim(), "1" | "on"))
+                    }) && let Fields::Valu(v) = &inst.fields {
+                        // Apply the output modifier and clamp before narrowing.
+                        // write_half preserves the half not selected by op_sel[3].
+                        if v.omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                        let lo = to_f16(self, f);
+                        return self.write_half(inst, lo, None);
+                    }
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
