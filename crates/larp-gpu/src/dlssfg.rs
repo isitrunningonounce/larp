@@ -178,6 +178,7 @@ impl Generator {
 
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
+const DYNAMIC: u32 = MOST_GENERATED + 1;
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 0 the default.
@@ -260,6 +261,15 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
+/// Requests NVIDIA Dynamic frame generation through Streamline.
+pub fn ask_dynamic() {
+    ASKED.store(DYNAMIC, Relaxed);
+}
+
+pub(crate) fn dynamic_asked() -> bool {
+    ASKED.load(Relaxed) == DYNAMIC
+}
+
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
@@ -277,11 +287,14 @@ pub fn ask_generator(which: Option<u32>) {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     let asked = asked();
-    if asked == 0 {
+    if asked == 0 && !dynamic_asked() {
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
         return said;
+    }
+    if dynamic_asked() {
+        return "Dynamic frame generation needs Streamline. Restart to use it.".to_owned();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
@@ -327,7 +340,8 @@ fn fsr_version() -> String {
 
 /// What was asked for.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    let mode = ASKED.load(Relaxed);
+    if mode == DYNAMIC { 0 } else { mode }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -892,7 +906,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !(crate::slfg::live() && asked_streamline().0 != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2506,11 +2520,11 @@ pub(crate) fn report(frames: f64) {
 }
 
 
-/// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
-pub(crate) fn asked_count() -> u32 {
-    asked()
+/// The requested fixed count and whether to use Dynamic. In Dynamic mode
+/// Streamline gets a count of one, including for the fixed 2x fallback.
+pub(crate) fn asked_streamline() -> (u32, bool) {
+    let mode = ASKED.load(Relaxed);
+    if mode == DYNAMIC { (1, true) } else { (mode, false) }
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its

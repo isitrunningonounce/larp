@@ -72,7 +72,8 @@ macro_rules! once {
 
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
-/// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
+/// MFG Unlocker ([`prefer`]) or the initial frame generation setting asks
+/// for Dynamic. Else larp's own NGX path, on Windows and
 /// under Wine alike.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -81,7 +82,11 @@ pub fn backend_streamline() -> bool {
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        let dynamic = crate::dlssfg::dynamic_asked();
+        if dynamic {
+            tracing::info!("frame generation: Streamline backend selected for Dynamic");
+        }
+        on || dynamic || PREFERRED.load(Acquire)
     })
 }
 
@@ -219,6 +224,7 @@ fn usual_dirs() -> Vec<PathBuf> {
 
 /// What Streamline loads from its folder for frame generation, besides the
 /// interposer: the plugins of the features [`init`] asks for.
+const MODEL: &str = "nvngx_dlssg.dll";
 const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
 
 /// A file of Streamline's that is not there, and the folders it was looked
@@ -229,8 +235,8 @@ pub struct MissingFile {
     pub searched: Vec<PathBuf>,
 }
 
-/// The folder [`dir`] gives if the interposer and every plugin of frame
-/// generation are in it, else the first file missing. Nothing is loaded or
+/// The folder containing the interposer and frame generation plugins,
+/// provided the DLSS-G model is also in a plugin search folder. Nothing is loaded or
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
@@ -240,10 +246,14 @@ pub fn find_runtime() -> Result<PathBuf, MissingFile> {
         };
         return Err(MissingFile { file: INTERPOSER, searched });
     };
-    match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
-        Some(&file) => Err(MissingFile { file, searched: vec![dir] }),
-        None => Ok(dir),
+    if let Some(&file) = PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
+        return Err(MissingFile { file, searched: vec![dir] });
     }
+    let searched = runtime_search_paths(&dir);
+    if !searched.iter().any(|d| d.join(MODEL).is_file()) {
+        return Err(MissingFile { file: MODEL, searched });
+    }
+    Ok(dir)
 }
 
 /// Loads Streamline and asks for DLSS-G, Reflex and PCL; call once, before
@@ -267,13 +277,8 @@ pub(crate) fn init() {
 }
 
 fn load_and_init() -> Result<(), String> {
-    let dir = dir().ok_or_else(|| {
-        format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
-    })?;
+    let dir = find_runtime().map_err(|missing| format!("missing {} (looked in {:?})", missing.file, missing.searched))?;
     let path = std::path::absolute(dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
-    if !path.is_file() {
-        return Err(format!("no {INTERPOSER} in {}", dir.display()));
-    }
     if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
         tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
     } else {
@@ -282,8 +287,7 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let search_dirs = runtime_search_paths(&dir);
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
@@ -313,6 +317,7 @@ fn load_and_init() -> Result<(), String> {
         project_id: PROJECT_ID.as_ptr(),
         render_api: abi::RENDER_API_D3D12,
     };
+    tracing::info!(flags = format_args!("{:#04x}", preferences.flags), "Streamline: slInit preference flags");
     // SAFETY: a filled preferences structure; the library copies what it keeps.
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
     if code != 0 {
@@ -459,6 +464,11 @@ fn wide(path: &Path) -> Vec<u16> {
 /// omitting the DLSS folder causes larp's subsequent NGX DLSS Super Resolution
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
 /// is duplicated into `<exe>\streamline` (issue #1080).
+fn runtime_search_paths(streamline_dir: &Path) -> Vec<PathBuf> {
+    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    plugin_search_paths(streamline_dir, dlss_dir.as_deref())
+}
+
 fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
     let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
     let mut dirs = vec![primary.clone()];
@@ -818,6 +828,9 @@ struct State {
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
+    dynamic_supported: bool,
+    dynamic_target: Option<u32>,
+    rejected_dynamic_target: Option<u32>,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
@@ -828,6 +841,13 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+}
+
+pub const DEFAULT_DYNAMIC_TARGET: u32 = 80;
+static DYNAMIC_TARGET: AtomicU32 = AtomicU32::new(DEFAULT_DYNAMIC_TARGET);
+
+pub fn ask_dynamic_target(fps: u32) {
+    DYNAMIC_TARGET.store(fps.min(1000), Relaxed);
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -848,7 +868,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let (wanted, dynamic) = crate::dlssfg::asked_streamline();
+    let target = dynamic.then(|| DYNAMIC_TARGET.load(Relaxed));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
@@ -858,12 +879,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, target, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, target, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -918,16 +939,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, target, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, target: Option<u32>, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    if state.rejected_dynamic_target != target {
+        state.rejected_dynamic_target = None;
+    }
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -940,8 +964,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
+        state.dynamic_supported = code == 0 && s.is_dynamic_mfg_supported == 1;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        tracing::info!(most = state.most, native_most, dynamic = state.dynamic_supported, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
     } else if on && state.native_most != 0 && !state.stepped_down {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {
@@ -949,15 +974,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
-        return;
-    }
-    if on {
-        crate::mfg::try_unlock_loaded_providers();
-    }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
-        options.num_frames_to_generate = gen_count.max(1);
+    let try_set = |enable: bool, gen_count: u32, target: Option<u32>| -> i32 {
+        let mut options = dlssg_options(enable, gen_count, target);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -966,8 +984,29 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    if let Some(fps) = target.filter(|_| on && state.dynamic_supported && state.rejected_dynamic_target != target) {
+        if state.on && state.dynamic_target == Some(fps) {
+            return;
+        }
+        let code = try_set(true, 1, Some(fps));
+        tracing::info!(target_fps = fps, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation Dynamic options");
+        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            state.on = true;
+            state.generated = 1;
+            state.dynamic_target = Some(fps);
+            return;
+        }
+        state.rejected_dynamic_target = Some(fps);
+        tracing::warn!(target_fps = fps, "Streamline: Dynamic options refused; trying fixed 2x");
+    }
+    if on == state.on && generated == state.generated && state.dynamic_target.is_none() {
+        return;
+    }
+    if on {
+        crate::mfg::try_unlock_loaded_providers();
+    }
     let was_on = state.on;
-    let code = try_set(on, generated);
+    let code = try_set(on, generated, None);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
@@ -975,6 +1014,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.dynamic_target = None;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -999,7 +1039,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback);
+            let code = try_set(true, fallback, None);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1010,12 +1050,27 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.dynamic_target = None;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
             }
         }
     }
+}
+
+fn dlssg_options(on: bool, generated: u32, target: Option<u32>) -> abi::DlssgOptions {
+    let mode = match (on, target) {
+        (false, _) => abi::DLSSG_OFF,
+        (true, Some(_)) => abi::DLSSG_DYNAMIC,
+        (true, None) => abi::DLSSG_ON,
+    };
+    let mut options = abi::DlssgOptions::new(mode);
+    options.num_frames_to_generate = if mode == abi::DLSSG_DYNAMIC { 1 } else { generated.max(1) };
+    if mode == abi::DLSSG_DYNAMIC {
+        options.dynamic_target_frame_rate = target.unwrap_or_default() as f32;
+    }
+    options
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1067,6 +1122,8 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.dynamic_target = None;
+        s.rejected_dynamic_target = None;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
@@ -1090,8 +1147,12 @@ pub(crate) fn status() -> Option<String> {
         return Some("Streamline: not in (see the log).".to_owned());
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = FG_PER.load(Relaxed);
     let mut said = match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        Some(s) if s.dynamic_target == Some(0) => format!("DLSS-G through Streamline: Dynamic, display refresh target (shown {shown}x)."),
+        Some(s) if let Some(fps) = s.dynamic_target => format!("DLSS-G through Streamline: Dynamic, {fps} FPS target (shown {shown}x)."),
+        Some(s) if s.on && crate::dlssfg::dynamic_asked() => format!("DLSS-G through Streamline: Dynamic unavailable; fixed 2x (shown {shown}x)."),
+        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {shown}x).", s.generated + 1),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
     drop(state);
@@ -1125,6 +1186,27 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_options_keep_refresh_distinct_from_fixed_multipliers() {
+        let dynamic = dlssg_options(true, 5, Some(DEFAULT_DYNAMIC_TARGET));
+        assert_eq!(dynamic.mode, abi::DLSSG_DYNAMIC);
+        assert_eq!(dynamic.num_frames_to_generate, 1);
+        assert_eq!(dynamic.dynamic_target_frame_rate, 80.0);
+
+        let refresh = dlssg_options(true, 5, Some(0));
+        assert_eq!(refresh.mode, abi::DLSSG_DYNAMIC);
+        assert_eq!(refresh.dynamic_target_frame_rate, 0.0);
+
+        let fixed = dlssg_options(true, 5, None);
+        assert_eq!(fixed.mode, abi::DLSSG_ON);
+        assert_eq!(fixed.num_frames_to_generate, 5);
+        assert_eq!(fixed.dynamic_target_frame_rate, 0.0);
+
+        let off = dlssg_options(false, 0, Some(80));
+        assert_eq!(off.mode, abi::DLSSG_OFF);
+        assert_eq!(off.dynamic_target_frame_rate, 0.0);
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

@@ -284,6 +284,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::FrameGenerationTarget => text.trim().parse::<u32>().ok().filter(|fps| *fps <= 1000).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -344,8 +345,15 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            if value == Some(larp_game::settings::DYNAMIC_FRAME_GENERATION) {
+                larp_gpu::dlssfg::ask_dynamic();
+            } else {
+                larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            }
         }
+        Target::FrameGenerationTarget => larp_gpu::slfg::ask_dynamic_target(
+            value.map_or(larp_gpu::slfg::DEFAULT_DYNAMIC_TARGET, |v| v as u32),
+        ),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -402,6 +410,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+        Target::FrameGenerationTarget => String::new(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
@@ -978,6 +987,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -1024,6 +1034,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::FrameGenerationTarget
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -1224,6 +1235,21 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    #[test]
+    fn frame_generation_choices_preserve_fixed_modes_and_add_dynamic() {
+        let mode = SETTINGS.iter().find(|s| s.target == Target::FrameGeneration).unwrap();
+        let value = |text| parse(mode, text).flatten().map(|i| mode.choices[i].value);
+        for (text, fixed) in [("off", 0.0), ("2x", 1.0), ("3x", 2.0), ("4x", 3.0), ("5x", 4.0), ("6x", 5.0)] {
+            assert_eq!(value(text), Some(fixed));
+        }
+        assert_eq!(value("Dynamic"), Some(larp_game::settings::DYNAMIC_FRAME_GENERATION));
+
+        let target = SETTINGS.iter().find(|s| s.target == Target::FrameGenerationTarget).unwrap();
+        assert_eq!(parse(target, "default"), Some(None));
+        let refresh = parse(target, "0").flatten().unwrap();
+        assert_eq!(target.choices[refresh].value, 0.0);
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
