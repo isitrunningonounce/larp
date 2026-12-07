@@ -417,3 +417,14 @@ pub(crate) fn say(why: &str) {
         tracing::warn!("  stall: {line}");
     }
 }
+
+/// Whether a thread of ours is in one of the layer's own waits now: any slot
+/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`] (a
+/// lock of ours, the card, the line of submissions, a wide refresh, a
+/// pipeline made or waited for, a guard fault's handler). For the title's
+/// watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`): relaxed
+/// loads of at most [`SLOTS`] words, called once a second.
+pub fn our_wait_open() -> bool {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}

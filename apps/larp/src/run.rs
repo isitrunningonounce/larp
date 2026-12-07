@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+mod stallfeed;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -56,6 +58,8 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    // Keep the stall watcher alive only while this image is mapped.
+    let _stall_feed = stallfeed::start(larp_loader::watchdog_heartbeat(image.base(), &original_hash));
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
