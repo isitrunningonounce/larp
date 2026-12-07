@@ -30,6 +30,7 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+pub mod benchfly;
 pub mod hookguard;
 pub mod mousehook;
 pub mod modules;

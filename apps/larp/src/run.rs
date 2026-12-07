@@ -274,6 +274,8 @@ pub fn run(
     crate::weather::install(&hash, image.base())?;
     if larp_game::hooks::hooks(&hash).is_some() {
         crate::effects::install(image.base(), image.info().size_of_image as usize);
+        // SAFETY: this is a known build and no title thread has started.
+        unsafe { larp_hle::benchfly::install(image.base()) };
     }
     // SAFETY: the title image is mapped and its threads have yet to start.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize,

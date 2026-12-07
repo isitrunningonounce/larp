@@ -75,6 +75,11 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Draws recorded on the host, used by the drive benchmark's scene detector.
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
+
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
