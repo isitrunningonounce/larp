@@ -20,6 +20,7 @@ mod pieces;
 mod run;
 mod weather;
 mod effects;
+mod v4_defaults;
 mod shader;
 mod subrender;
 mod translate;
@@ -214,6 +215,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    v4_defaults::apply();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
