@@ -268,6 +268,9 @@ pub fn run(
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     crate::weather::install(&hash, image.base())?;
+    // SAFETY: the title image is mapped and its threads have yet to start.
+    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize,
+        larp_game::hooks::hooks(&hash).is_some()) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

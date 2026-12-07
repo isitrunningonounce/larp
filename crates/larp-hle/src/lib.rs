@@ -35,6 +35,7 @@ pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
