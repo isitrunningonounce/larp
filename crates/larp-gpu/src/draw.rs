@@ -2871,6 +2871,22 @@ impl State {
         self.set_again(list);
     }
 
+    /// After a draw recorded into `list`: where it was one of the title's
+    /// final composites, larp's picture pass on its first target
+    /// (`crate::postfx`), before the title draws anything more there.
+    fn after_composite(&mut self, list: &HostList) {
+        if !crate::postfx::on() {
+            return;
+        }
+        let composite = crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| crate::postfx::is_composite(s.shader.stage, &s.shader.hash)));
+        let Some(record) = self.target_views.first().copied().filter(|_| composite) else { return };
+        let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        if crate::postfx::record(list, target, record.desc()) {
+            self.after_foreign(list);
+        }
+    }
+
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -6451,6 +6467,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            self.after_composite(list);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
