@@ -889,7 +889,7 @@ pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
     bars::summary()
 }
 
-pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 2])> {
+pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 3])> {
     subs::summary()
 }
 
@@ -898,7 +898,7 @@ pub(crate) fn early_hudless() -> bool {
 }
 
 pub(crate) fn read_bar_rows() -> bool {
-    bars::active() & (bars::RESET | bars::MASK | bars::EXTENT | bars::RESTORE) != 0
+    (bars::active() != 0 || subs::active() & (subs::UI | subs::REAL_ROWS) != 0)
         && crate::dlssfg::asked_streamline().0 != 0
 }
 
@@ -945,7 +945,18 @@ pub(crate) fn before_present(
         (None, false)
     };
     let rows = colour.as_ref().and_then(bars::detect);
-    let restore = rows.filter(|_| active & bars::RESTORE != 0);
+    let subtitle = subs::active();
+    let ui = if subtitle & subs::UI != 0 && early_hud && inputs.is_some() {
+        hud.as_ref().and_then(|hud| subs::ui_plane(
+            shown, hud, bars::tag_extent(rows, size), size, &mut state.ui_texture,
+        ))
+    } else {
+        None
+    };
+    // Prefer the UI plane when available. The workaround handles frames
+    // without the identified copy, or every letterboxed frame on its own.
+    let real_rows = rows.filter(|_| subtitle & subs::REAL_ROWS != 0 && ui.is_none()).map(subs::real_rows);
+    let restore = real_rows.or_else(|| rows.filter(|_| active & bars::RESTORE != 0));
     // Streamline copies back-buffer pixels outside this rectangle unchanged
     // into the generated frame. The proxy owns the actual generated presents.
     let colour_extent = bars::tag_extent(restore, size);
@@ -966,16 +977,8 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let subtitle = subs::active();
-        let ui = if subtitle & subs::UI != 0 && early_hud {
-            hud.as_ref().and_then(|hud| subs::ui_plane(
-                shown, hud, bars::tag_extent(rows, size), size, &mut state.ui_texture,
-            ))
-        } else {
-            None
-        };
         let masked = active & bars::MASK != 0 && rows.is_some_and(|rows| bars::mask(f, rows, hud.as_ref()));
-        let crop = rows.filter(|_| active & bars::EXTENT != 0);
+        let crop = real_rows.or_else(|| rows.filter(|_| active & bars::EXTENT != 0));
         let extent = |size| bars::tag_extent(crop, size);
         let depth_extent = extent(f.render);
         let vectors_extent = extent(f.vectors_size);
@@ -1032,7 +1035,10 @@ pub(crate) fn before_present(
             subs::touched(subs::UI);
         }
         state.restore_tagged = restore.is_some();
-        if state.restore_tagged {
+        if real_rows.is_some() {
+            subs::touched(subs::REAL_ROWS);
+        }
+        if state.restore_tagged && active & bars::RESTORE != 0 {
             bars::touched(bars::RESTORE);
         }
         if cut {
@@ -1041,8 +1047,9 @@ pub(crate) fn before_present(
         if masked {
             bars::touched(bars::MASK);
         }
-        if depth_extent.top != 0 || depth_extent.height != f.render[1]
-            || vectors_extent.top != 0 || vectors_extent.height != f.vectors_size[1]
+        if active & bars::EXTENT != 0
+            && (depth_extent.top != 0 || depth_extent.height != f.render[1]
+                || vectors_extent.top != 0 || vectors_extent.height != f.vectors_size[1])
         {
             bars::touched(bars::EXTENT);
         }

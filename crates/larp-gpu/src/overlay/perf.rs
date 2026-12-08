@@ -489,9 +489,9 @@ mod sampler {
                 let (active, [reset, inputs, extent, restore]) = crate::slfg::bar_status();
                 rows.push(line("FG bars", active, Tone::Value));
                 rows.push(line("Frames 1/2/3/4", format!("{reset}/{inputs}/{extent}/{restore}"), Tone::Value));
-                if let Some((active, [early, ui])) = crate::slfg::subtitle_status() {
+                if let Some((active, [early, ui, real])) = crate::slfg::subtitle_status() {
                     rows.push(line("FG subtitles", active, Tone::Value));
-                    rows.push(line("Subtitle frames 1/2", format!("{early}/{ui}"), Tone::Value));
+                    rows.push(line("Subtitle frames 1/2/3", format!("{early}/{ui}/{real}"), Tone::Value));
                 }
             }
             // The frames' times, a bar each, the top of the graph the

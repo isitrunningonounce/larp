@@ -4,20 +4,26 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 pub(super) const EARLY: u8 = 1;
 pub(super) const UI: u8 = 2;
-const ALL: u8 = EARLY | UI;
+pub(super) const REAL_ROWS: u8 = 4;
+const ALL: u8 = EARLY | UI | REAL_ROWS;
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static HELD: AtomicU8 = AtomicU8::new(0);
 static USED: AtomicBool = AtomicBool::new(false);
-static TOUCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TOUCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(super) fn init() {
     let value = std::env::var("LARP_FG_SUBS").ok();
-    select(match value.as_deref().map(str::trim) {
+    select(startup(value.as_deref()));
+}
+
+fn startup(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
         Some("all") => ALL,
         Some("1") => EARLY,
         Some("2") => UI,
+        Some("3") => REAL_ROWS,
         _ => 0,
-    });
+    }
 }
 
 pub(super) fn active() -> u8 {
@@ -28,7 +34,7 @@ pub(super) fn touched(candidate: u8) {
     TOUCHED[candidate.trailing_zeros() as usize].fetch_add(1, Relaxed);
 }
 
-pub(super) fn summary() -> Option<(&'static str, [u64; 2])> {
+pub(super) fn summary() -> Option<(&'static str, [u64; 3])> {
     USED.load(Relaxed).then(|| (name(active()), TOUCHED.each_ref().map(|n| n.load(Relaxed))))
 }
 
@@ -36,7 +42,8 @@ fn name(active: u8) -> &'static str {
     match active {
         EARLY => "1 Early HUD-less",
         UI => "2 UI colour",
-        ALL => "1+2",
+        REAL_ROWS => "3 Real rows",
+        ALL => "1+2+3",
         _ => "Off",
     }
 }
@@ -68,6 +75,7 @@ pub(super) fn poll_keys() {
         select(match active() {
             0 | ALL => EARLY,
             EARLY => UI,
+            UI => REAL_ROWS,
             _ => 0,
         });
     }
@@ -160,4 +168,22 @@ fn subtitle_band(colour: super::abi::Extent) -> [u32; 2] {
 #[test]
 fn subtitle_band_excludes_the_letterbox_rows() {
     assert_eq!(subtitle_band(super::abi::Extent { top: 100, left: 0, width: 1920, height: 880 }), [804, 980]);
+}
+
+/// Keep the real frame's lower fifth of the active image above the bar.
+/// This is a fixed band workaround, not a subtitle draw boundary.
+pub(super) fn real_rows(rows: super::bars::Rows) -> super::bars::Rows {
+    let band = subtitle_band(super::bars::tag_extent(Some(rows), [1, rows.height]));
+    super::bars::Rows { bottom: rows.height - band[0], ..rows }
+}
+
+#[cfg(test)]
+#[test]
+fn subtitles_default_to_off_and_offer_three_start_values() {
+    assert_eq!(startup(None), 0);
+    assert_eq!(startup(Some("off")), 0);
+    assert_eq!(startup(Some("all")), ALL);
+    assert_eq!(startup(Some("1")), EARLY);
+    assert_eq!(startup(Some("2")), UI);
+    assert_eq!(startup(Some("3")), REAL_ROWS);
 }
