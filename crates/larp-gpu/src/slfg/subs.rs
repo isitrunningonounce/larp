@@ -1,13 +1,11 @@
 //! Live experiments for subtitle separation in Streamline.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub(super) const EARLY: u8 = 1;
 pub(super) const UI: u8 = 2;
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static HELD: AtomicU8 = AtomicU8::new(0);
-static USED: AtomicBool = AtomicBool::new(false);
-static TOUCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(super) fn init() {
     let value = std::env::var("LARP_FG_SUBS").ok();
@@ -27,14 +25,6 @@ pub(super) fn active() -> u8 {
     ACTIVE.load(Relaxed)
 }
 
-pub(super) fn touched(candidate: u8) {
-    TOUCHED[candidate.trailing_zeros() as usize].fetch_add(1, Relaxed);
-}
-
-pub(super) fn summary() -> Option<(&'static str, [u64; 2])> {
-    USED.load(Relaxed).then(|| (name(active()), TOUCHED.each_ref().map(|n| n.load(Relaxed))))
-}
-
 fn name(active: u8) -> &'static str {
     match active {
         EARLY => "1 Early HUD-less",
@@ -45,7 +35,6 @@ fn name(active: u8) -> &'static str {
 
 fn select(active: u8) {
     ACTIVE.store(active, Relaxed);
-    USED.fetch_or(active != 0, Relaxed);
     tracing::info!(active = name(active), "Streamline subtitle candidates");
 }
 

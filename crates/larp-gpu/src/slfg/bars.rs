@@ -1,6 +1,6 @@
 //! Live experiments for letterboxed Streamline presents.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -11,7 +11,6 @@ pub(super) const RESTORE: u8 = 8;
 const ALL: u8 = RESET | MASK | EXTENT | RESTORE;
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static HELD: AtomicU8 = AtomicU8::new(0);
-static TOUCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Read once from Streamline's startup, before any presents or key polls.
 pub(super) fn init() {
@@ -48,10 +47,6 @@ pub(super) fn active() -> u8 {
     ACTIVE.load(Relaxed)
 }
 
-pub(super) fn touched(candidate: u8) {
-    TOUCHED[candidate.trailing_zeros() as usize].fetch_add(1, Relaxed);
-}
-
 fn name(active: u8) -> &'static str {
     match active {
         RESET => "1 Reset",
@@ -61,10 +56,6 @@ fn name(active: u8) -> &'static str {
         ALL => "1+2+3+4",
         _ => "Off",
     }
-}
-
-pub(in crate::slfg) fn summary() -> (&'static str, [u64; 4]) {
-    (name(active()), TOUCHED.each_ref().map(|n| n.load(Relaxed)))
 }
 
 /// Poll alongside F9, with the title window in focus.

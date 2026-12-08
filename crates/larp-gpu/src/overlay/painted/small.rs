@@ -34,12 +34,6 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
     }
-    if let Some((active, [reset, inputs, extent, restore])) = s.fg_bars {
-        parts.push((format!("FG bars {active}  {reset}/{inputs}/{extent}/{restore}"), 400, O_LABEL));
-    }
-    if let Some((active, [early, ui])) = s.fg_subtitles {
-        parts.push((format!("FG subtitles {active}  {early}/{ui}"), 400, O_LABEL));
-    }
     let size = 18.0;
     let pad = 14.0;
     let gaps: Vec<f32> = parts

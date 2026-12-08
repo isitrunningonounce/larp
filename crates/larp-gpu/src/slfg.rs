@@ -885,14 +885,6 @@ pub(crate) fn bar_keys() {
     }
 }
 
-pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
-    bars::summary()
-}
-
-pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 2])> {
-    subs::summary()
-}
-
 pub(crate) fn early_hudless() -> bool {
     live() && subs::active() & (subs::EARLY | subs::UI) != 0 && crate::dlssfg::asked_streamline().0 != 0
 }
@@ -1024,28 +1016,8 @@ pub(crate) fn before_present(
             return false;
         }
         state.hud_tagged = tag_hud.is_some();
-        if early_hud && state.hud_tagged && subtitle & subs::EARLY != 0 {
-            subs::touched(subs::EARLY);
-        }
         state.ui_tagged = ui.is_some();
-        if state.ui_tagged {
-            subs::touched(subs::UI);
-        }
         state.restore_tagged = restore.is_some();
-        if state.restore_tagged {
-            bars::touched(bars::RESTORE);
-        }
-        if cut {
-            bars::touched(bars::RESET);
-        }
-        if masked {
-            bars::touched(bars::MASK);
-        }
-        if depth_extent.top != 0 || depth_extent.height != f.render[1]
-            || vectors_extent.top != 0 || vectors_extent.height != f.vectors_size[1]
-        {
-            bars::touched(bars::EXTENT);
-        }
         once!(
             info,
             render = ?f.render,
