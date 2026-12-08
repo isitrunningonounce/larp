@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 pub(super) const EARLY: u8 = 1;
 pub(super) const UI: u8 = 2;
-const ALL: u8 = EARLY | UI;
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static HELD: AtomicU8 = AtomicU8::new(0);
 static USED: AtomicBool = AtomicBool::new(false);
@@ -17,9 +16,9 @@ pub(super) fn init() {
 
 fn startup(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
-        Some("all") => ALL,
         None | Some("1") => EARLY,
-        Some("2") => UI,
+        // The former all setting still includes the early copy through UI.
+        Some("all" | "2") => UI,
         _ => 0,
     }
 }
@@ -40,7 +39,6 @@ fn name(active: u8) -> &'static str {
     match active {
         EARLY => "1 Early HUD-less",
         UI => "2 UI colour",
-        ALL => "1+2",
         _ => "Off",
     }
 }
@@ -66,11 +64,11 @@ pub(super) fn poll_keys() {
     let previous = HELD.swap(held, Relaxed);
     let pressed = (held | tapped) & !previous;
     if pressed & 0b0011 != 0 {
-        select(if active() == ALL { 0 } else { ALL });
+        select(if active() == EARLY { 0 } else { EARLY });
     }
     if pressed & 0b1100 != 0 {
         select(match active() {
-            0 | ALL => EARLY,
+            0 => EARLY,
             EARLY => UI,
             _ => 0,
         });
@@ -171,7 +169,7 @@ fn subtitle_band_excludes_the_letterbox_rows() {
 fn subtitles_default_to_early_hudless_and_offer_two_start_values() {
     assert_eq!(startup(None), EARLY);
     assert_eq!(startup(Some("off")), 0);
-    assert_eq!(startup(Some("all")), ALL);
+    assert_eq!(startup(Some("all")), UI);
     assert_eq!(startup(Some("1")), EARLY);
     assert_eq!(startup(Some("2")), UI);
     assert_eq!(startup(Some("3")), 0);
