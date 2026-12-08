@@ -887,7 +887,7 @@ pub(crate) fn read_bar_rows() -> bool {
 }
 
 pub(crate) fn bar_hudless() -> bool {
-    live() && bars::active() & bars::MASK != 0 && crate::dlssfg::asked_streamline().0 != 0
+    live() && bars::active() & (bars::MASK | bars::EXTENT) != 0 && crate::dlssfg::asked_streamline().0 != 0
 }
 
 pub(crate) fn before_present(
@@ -942,21 +942,25 @@ pub(crate) fn before_present(
             return false;
         }
         let masked = active & bars::MASK != 0 && rows.is_some_and(|rows| bars::mask(f, rows, hud.as_ref()));
+        let crop = rows.filter(|_| active & bars::EXTENT != 0);
+        let extent = |size| bars::tag_extent(crop, size);
+        let depth_extent = extent(f.render);
+        let vectors_extent = extent(f.vectors_size);
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         let mut tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, depth_extent),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, vectors_extent),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::default()),
         ];
         let mut hud_resource;
-        if let Some(hud) = hud.as_ref().filter(|_| masked) {
+        if let Some(hud) = hud.as_ref().filter(|_| masked || crop.is_some()) {
             let desc = unsafe { hud.GetDesc() };
             hud_resource = abi::Resource::texture(hud.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
             tags[2] = abi::ResourceTag::new(&mut hud_resource, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT,
-                abi::Extent::sized([desc.Width as u32, desc.Height]));
+                extent([desc.Width as u32, desc.Height]));
         }
-        let count = if masked { 3 } else { 2 };
+        let count = if masked || crop.is_some() { 3 } else { 2 };
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
@@ -969,6 +973,11 @@ pub(crate) fn before_present(
         }
         if masked {
             bars::touched(bars::MASK);
+        }
+        if depth_extent.top != 0 || depth_extent.height != f.render[1]
+            || vectors_extent.top != 0 || vectors_extent.height != f.vectors_size[1]
+        {
+            bars::touched(bars::EXTENT);
         }
         once!(
             info,
@@ -994,7 +1003,11 @@ pub(crate) fn before_present(
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(Box::new((f.keep, hud)));
+        if let Some(hud) = hud {
+            state.kept.push(Box::new((f.keep, hud)));
+        } else {
+            state.kept.push(f.keep);
+        }
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }

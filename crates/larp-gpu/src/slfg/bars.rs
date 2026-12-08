@@ -340,3 +340,18 @@ impl Upload {
         }
     }
 }
+
+pub(super) fn tag_extent(rows: Option<Rows>, size: [u32; 2]) -> super::abi::Extent {
+    let Some(rows) = rows else { return super::abi::Extent::sized(size) };
+    let [width, height] = size;
+    let [top, bottom] = rows.at(height);
+    super::abi::Extent { top, left: 0, width, height: height - top - bottom }
+}
+
+#[cfg(test)]
+#[test]
+fn extent_scales_at_each_input_resolution() {
+    let rows = Some(Rows { top: 120, bottom: 120, height: 1080 });
+    let extent = tag_extent(rows, [1280, 720]);
+    assert_eq!((extent.top, extent.left, extent.width, extent.height), (80, 0, 1280, 560));
+}
