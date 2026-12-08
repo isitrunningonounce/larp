@@ -11,7 +11,7 @@ pub(super) struct Snapshot {
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
     pub(super) fg_bars: Option<(&'static str, [u64; 4])>,
-    pub(super) fg_subtitles: Option<(&'static str, [u64; 3])>,
+    pub(super) fg_subtitles: Option<(&'static str, [u64; 2])>,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").
