@@ -215,7 +215,9 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
@@ -233,6 +235,7 @@ mod sampler {
     }
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
+    const RAM_REFRESH: Duration = Duration::from_secs(1);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
@@ -253,6 +256,7 @@ mod sampler {
         minute: VecDeque<f32>,
         minute_ms: f32,
         refreshed: Option<Instant>,
+        ram_requested: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
         /// The widest the panel was made while it shows: it does not
@@ -262,6 +266,28 @@ mod sampler {
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    static RAM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    fn request_ram_sample() {
+        static REQUESTS: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+        let requests = REQUESTS.get_or_init(|| {
+            let (send, receive) = sync_channel(1);
+            // The private working set can take milliseconds to count.
+            // Sample it on demand, away from the presenting thread.
+            std::thread::Builder::new()
+                .name("larp-perf-ram".into())
+                .spawn(move || {
+                    while receive.recv().is_ok() {
+                        RAM_BYTES.store(crate::host::private_resident(), Ordering::Relaxed);
+                    }
+                })
+                .ok()?;
+            Some(send)
+        });
+        if let Some(requests) = requests {
+            let _ = requests.try_send(());
+        }
+    }
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
@@ -294,6 +320,7 @@ mod sampler {
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
+                ram_requested: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
             });
@@ -316,6 +343,10 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        if s.ram_requested.is_none_or(|at| now.duration_since(at) >= RAM_REFRESH) {
+            s.ram_requested = Some(now);
+            request_ram_sample();
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
@@ -540,16 +571,11 @@ mod sampler {
                     Tone::Value,
                 ));
             }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            let ram_bytes = RAM_BYTES.load(Ordering::Relaxed);
+            let ram = if ram_bytes == 0 { "-".to_owned() } else { format!("{:.1} GB", gb(ram_bytes)) };
+            rows.push(line("RAM", ram, Tone::Value));
+            // The card's own memory in use, the target and the budget,
+            // then its pools and the PC's memory shared with the card.
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
