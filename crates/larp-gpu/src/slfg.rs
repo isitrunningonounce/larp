@@ -844,6 +844,8 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     previous_bars: Option<bars::Rows>,
     cinematic: bool,
+    hud_tagged: bool,
+    restore_tagged: bool,
 }
 
 pub const DEFAULT_DYNAMIC_TARGET: u32 = 60;
@@ -882,7 +884,7 @@ pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
 }
 
 pub(crate) fn read_bar_rows() -> bool {
-    bars::active() & (bars::RESET | bars::MASK | bars::EXTENT) != 0
+    bars::active() & (bars::RESET | bars::MASK | bars::EXTENT | bars::RESTORE) != 0
         && crate::dlssfg::asked_streamline().0 != 0
 }
 
@@ -921,10 +923,14 @@ pub(crate) fn before_present(
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let active = bars::active();
     let hud = bar_hudless().then(|| crate::hudless::presented(shown)).flatten();
     let rows = colour.as_ref().and_then(bars::detect);
+    let restore = rows.filter(|_| active & bars::RESTORE != 0);
+    // Streamline copies back-buffer pixels outside this rectangle unchanged
+    // into the generated frame. The proxy owns the actual generated presents.
+    let colour_extent = bars::tag_extent(restore, size);
+    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, [colour_extent.width, colour_extent.height]]);
     let bars_changed = state.previous_bars != rows;
     let reset_enabled = active & bars::RESET != 0;
     state.previous_bars = if reset_enabled { rows } else { None };
@@ -952,21 +958,38 @@ pub(crate) fn before_present(
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, depth_extent),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, vectors_extent),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::default()),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, 0, colour_extent),
         ];
         let mut hud_resource;
-        if let Some(hud) = hud.as_ref().filter(|_| masked || crop.is_some()) {
+        let tag_hud = hud.as_ref().filter(|_| masked || crop.is_some());
+        if let Some(hud) = tag_hud {
             let desc = unsafe { hud.GetDesc() };
             hud_resource = abi::Resource::texture(hud.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
-            tags[2] = abi::ResourceTag::new(&mut hud_resource, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT,
-                extent([desc.Width as u32, desc.Height]));
+            let hud_size = [desc.Width as u32, desc.Height];
+            // The HUD-less extent must match the final colour subrect.
+            let hud_extent = bars::tag_extent(restore, hud_size);
+            tags[2] = abi::ResourceTag::new(
+                &mut hud_resource, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, hud_extent,
+            );
         }
-        let count = if masked || crop.is_some() { 3 } else { 2 };
+        let count = if restore.is_some() || state.restore_tagged {
+            4
+        } else if tag_hud.is_some() || state.hud_tagged {
+            3
+        } else {
+            2
+        };
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
+        }
+        state.hud_tagged = tag_hud.is_some();
+        state.restore_tagged = restore.is_some();
+        if state.restore_tagged {
+            bars::touched(bars::RESTORE);
         }
         if cut {
             bars::touched(bars::RESET);
@@ -994,12 +1017,23 @@ pub(crate) fn before_present(
         );
         true
     });
-    if !tagged && state.on {
+    if !tagged && (state.on || state.hud_tagged || state.restore_tagged) {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let tags = [
+            abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER,
+        ]
+        .map(|kind| {
+            let backbuffer = kind == abi::BUFFER_BACKBUFFER;
+            let lifecycle = if backbuffer { 0 } else { abi::VALID_UNTIL_PRESENT };
+            abi::ResourceTag::new(std::ptr::null_mut(), kind, lifecycle, abi::Extent::sized(size))
+        });
+        let count = if state.restore_tagged { 4 } else if state.hud_tagged { 3 } else { 2 };
+        // SAFETY: null tags reset the inputs and the colour subrect, if used.
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
+        if code == 0 {
+            state.hud_tagged = false;
+            state.restore_tagged = false;
+        }
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
