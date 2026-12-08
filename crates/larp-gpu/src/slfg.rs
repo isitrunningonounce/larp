@@ -44,6 +44,7 @@
 
 pub(crate) mod abi;
 mod bars;
+mod subs;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -268,6 +269,7 @@ pub(crate) fn init() {
             return;
         }
         bars::init();
+        subs::init();
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
@@ -877,11 +879,20 @@ pub fn set_cinematic_source(source: fn() -> bool) {
 pub(crate) fn bar_keys() {
     if live() {
         bars::poll_keys();
+        subs::poll_keys();
     }
 }
 
 pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
     bars::summary()
+}
+
+pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 1])> {
+    subs::summary()
+}
+
+pub(crate) fn early_hudless() -> bool {
+    live() && subs::active() & subs::EARLY != 0 && crate::dlssfg::asked_streamline().0 != 0
 }
 
 pub(crate) fn read_bar_rows() -> bool {
@@ -925,7 +936,12 @@ pub(crate) fn before_present(
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let active = bars::active();
-    let hud = bar_hudless().then(|| crate::hudless::presented(shown)).flatten();
+    let early = early_hudless();
+    let (hud, early_hud) = if bar_hudless() || early {
+        crate::hudless::presented_with_meta(shown, early)
+    } else {
+        (None, false)
+    };
     let rows = colour.as_ref().and_then(bars::detect);
     let restore = rows.filter(|_| active & bars::RESTORE != 0);
     // Streamline copies back-buffer pixels outside this rectangle unchanged
@@ -962,7 +978,7 @@ pub(crate) fn before_present(
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, 0, colour_extent),
         ];
         let mut hud_resource;
-        let tag_hud = hud.as_ref().filter(|_| masked || crop.is_some());
+        let tag_hud = hud.as_ref().filter(|_| masked || crop.is_some() || early_hud);
         if let Some(hud) = tag_hud {
             let desc = unsafe { hud.GetDesc() };
             hud_resource = abi::Resource::texture(hud.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
@@ -988,6 +1004,9 @@ pub(crate) fn before_present(
             return false;
         }
         state.hud_tagged = tag_hud.is_some();
+        if early_hud && state.hud_tagged {
+            subs::touched(subs::EARLY);
+        }
         state.restore_tagged = restore.is_some();
         if state.restore_tagged {
             bars::touched(bars::RESTORE);

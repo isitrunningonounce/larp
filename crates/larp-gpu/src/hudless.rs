@@ -37,6 +37,10 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Alpha-blended draw into the final scene target before the interface
+/// composite. The early-copy experiment treats it as a subtitle candidate.
+const EARLY_COMPOSITE: [&str; 2] = ["1d65098be346d062", "5510a9fd27ceb4b1"];
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
@@ -55,7 +59,7 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::slfg::bar_hudless())
+    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::slfg::bar_hudless() || crate::slfg::early_hudless())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -69,6 +73,7 @@ struct Copied {
     /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
+    early: bool,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -126,9 +131,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
-    if !composite {
+    let matches = |hashes: &[&str; 2]| triangle && hashes.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let early = crate::slfg::early_hudless() && matches(&EARLY_COMPOSITE);
+    if !early && !matches(&INTERFACE_COMPOSITE) {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
@@ -185,7 +190,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, target: shown, texture: copy, early });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -289,12 +294,23 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    presented_with_meta(shown, false).0
+}
+
+pub(crate) fn presented_with_meta(shown: &ID3D12Resource, early: bool) -> (Option<ID3D12Resource>, bool) {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let early_index = if early {
+        submitted.iter().position(|c| c.target == shown_addr && c.early)
+    } else {
+        None
+    };
+    let first = early_index
+        .or_else(|| submitted.iter().position(|c| c.target == shown_addr && !c.early))
+        .map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
@@ -320,5 +336,5 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map_or((None, false), |c| (Some(c.texture), c.early))
 }
