@@ -267,6 +267,7 @@ pub(crate) fn init() {
         if !backend_streamline() {
             return;
         }
+        bars::init();
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {

@@ -13,6 +13,36 @@ static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static HELD: AtomicU8 = AtomicU8::new(0);
 static TOUCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Read once from Streamline's startup, before any presents or key polls.
+pub(super) fn init() {
+    let startup = std::env::var("LARP_FG_BARS").ok();
+    select(initial_selection(startup.as_deref()));
+}
+
+fn initial_selection(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("all") => ALL,
+        Some("1") => RESET,
+        Some("2") => MASK,
+        Some("3") => EXTENT,
+        Some("4") => RESTORE,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_selection_defaults_to_off_and_accepts_each_candidate() {
+    assert_eq!(initial_selection(None), 0);
+    assert_eq!(initial_selection(Some("off")), 0);
+    assert_eq!(initial_selection(Some("invalid")), 0);
+    assert_eq!(initial_selection(Some("all")), ALL);
+    assert_eq!(initial_selection(Some("1")), RESET);
+    assert_eq!(initial_selection(Some("2")), MASK);
+    assert_eq!(initial_selection(Some("3")), EXTENT);
+    assert_eq!(initial_selection(Some("4")), RESTORE);
+}
+
 pub(super) fn active() -> u8 {
     ACTIVE.load(Relaxed)
 }
