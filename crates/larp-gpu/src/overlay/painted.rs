@@ -111,6 +111,7 @@ impl Recorder {
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
+            fg_bars: streamline.then(crate::slfg::bar_status),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
@@ -268,6 +269,7 @@ mod tests {
                 frame_ms: 16.7,
                 low1_fps: 56.0,
                 generation: (2, false),
+                fg_bars: None,
                 screen_fps: 120.0,
                 counted: true,
                 height: h,

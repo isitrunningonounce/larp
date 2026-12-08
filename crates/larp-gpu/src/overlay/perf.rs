@@ -93,6 +93,7 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        crate::slfg::bar_keys();
     }
 }
 
@@ -484,6 +485,11 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if streamline {
+                let (active, [reset, inputs, extent, restore]) = crate::slfg::bar_status();
+                rows.push(line("FG bars", active, Tone::Value));
+                rows.push(line("Frames 1/2/3/4", format!("{reset}/{inputs}/{extent}/{restore}"), Tone::Value));
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

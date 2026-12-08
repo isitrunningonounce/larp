@@ -2537,7 +2537,7 @@ pub(crate) struct ForStreamline {
     projection: StreamlineProjection,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
-    reset: bool,
+    pub reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).

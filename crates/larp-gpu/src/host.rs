@@ -17105,7 +17105,8 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let read_bars = streamline && crate::slfg::read_bar_rows();
+            let slot = if late() && !read_now && !read_bars {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -17165,6 +17166,12 @@ impl Host {
                     }
                 })
                 .flatten();
+            let bar_colour = if read_bars {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::capture::read_back(&self.device, list, &back)
+            } else {
+                None
+            };
             let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
@@ -17211,7 +17218,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], bar_colour);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

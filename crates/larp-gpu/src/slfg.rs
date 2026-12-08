@@ -43,6 +43,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+mod bars;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -841,6 +842,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    previous_bars: Option<bars::Rows>,
+    cinematic: bool,
 }
 
 pub const DEFAULT_DYNAMIC_TARGET: u32 = 60;
@@ -862,7 +865,28 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+static CINEMATIC_SOURCE: OnceLock<fn() -> bool> = OnceLock::new();
+
+pub fn set_cinematic_source(source: fn() -> bool) {
+    let _ = CINEMATIC_SOURCE.set(source);
+}
+
+pub(crate) fn bar_keys() {
+    if live() {
+        bars::poll_keys();
+    }
+}
+
+pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
+    bars::summary()
+}
+
+pub(crate) fn read_bar_rows() -> bool {
+    bars::active() & (bars::RESET | bars::MASK | bars::EXTENT) != 0
+        && crate::dlssfg::asked_streamline().0 != 0
+}
+
+pub(crate) fn before_present(frame: u64, size: [u32; 2], colour: Option<bars::Readback>) {
     if !live() {
         return;
     }
@@ -889,8 +913,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let active = bars::active();
+    let rows = colour.as_ref().and_then(bars::detect);
+    let bars_changed = state.previous_bars != rows;
+    let reset_enabled = active & bars::RESET != 0;
+    state.previous_bars = if reset_enabled { rows } else { None };
+    let cinematic = reset_enabled && CINEMATIC_SOURCE.get().is_some_and(|read| read());
+    let cinematic_started = cinematic && !state.cinematic;
+    state.cinematic = cinematic;
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        // The title's upscaler reset is already propagated by constants().
+        let cut = reset_enabled && (f.reset || bars_changed || cinematic_started);
+        let constants = f.constants(previous_sizes != sizes || cut);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -909,6 +943,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
+        }
+        if cut {
+            bars::touched(bars::RESET);
         }
         once!(
             info,
