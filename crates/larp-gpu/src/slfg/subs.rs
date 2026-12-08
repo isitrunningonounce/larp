@@ -19,7 +19,7 @@ pub(super) fn init() {
 fn startup(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("all") => ALL,
-        Some("1") => EARLY,
+        None | Some("1") => EARLY,
         Some("2") => UI,
         Some("3") => REAL_ROWS,
         _ => 0,
@@ -179,8 +179,8 @@ pub(super) fn real_rows(rows: super::bars::Rows) -> super::bars::Rows {
 
 #[cfg(test)]
 #[test]
-fn subtitles_default_to_off_and_offer_three_start_values() {
-    assert_eq!(startup(None), 0);
+fn subtitles_default_to_early_hudless_and_offer_three_start_values() {
+    assert_eq!(startup(None), EARLY);
     assert_eq!(startup(Some("off")), 0);
     assert_eq!(startup(Some("all")), ALL);
     assert_eq!(startup(Some("1")), EARLY);
