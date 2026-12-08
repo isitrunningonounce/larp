@@ -21,7 +21,8 @@ pub(super) fn init() {
 
 fn initial_selection(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
-        Some("all") => ALL,
+        None | Some("all") => ALL,
+        Some("off") => 0,
         Some("1") => RESET,
         Some("2") => MASK,
         Some("3") => EXTENT,
@@ -32,8 +33,8 @@ fn initial_selection(value: Option<&str>) -> u8 {
 
 #[cfg(test)]
 #[test]
-fn startup_selection_defaults_to_off_and_accepts_each_candidate() {
-    assert_eq!(initial_selection(None), 0);
+fn startup_selection_defaults_to_all_and_accepts_each_candidate() {
+    assert_eq!(initial_selection(None), ALL);
     assert_eq!(initial_selection(Some("off")), 0);
     assert_eq!(initial_selection(Some("invalid")), 0);
     assert_eq!(initial_selection(Some("all")), ALL);
