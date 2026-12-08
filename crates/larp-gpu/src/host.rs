@@ -17218,7 +17218,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], bar_colour);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], bar_colour, texture);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

@@ -2538,7 +2538,7 @@ pub(crate) struct ForStreamline {
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     pub reset: bool,
-    depth_inverted: bool,
+    pub depth_inverted: bool,
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,

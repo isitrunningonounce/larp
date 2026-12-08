@@ -123,3 +123,220 @@ fn detects_only_paired_bars() {
     assert!(edges(height, |_| true).is_none());
     assert!(edges(height, |y| y > 87).is_none());
 }
+
+impl Rows {
+    /// Round toward the outside of the frame so masking stays within the bars.
+    pub(super) fn at(self, height: u32) -> [u32; 2] {
+        [self.top, self.bottom].map(|n| (u64::from(n) * u64::from(height) / u64::from(self.height)) as u32)
+    }
+}
+
+/// Mask the copied inputs for this present. Title resources are untouched.
+pub(super) fn mask(
+    f: &crate::dlssfg::ForStreamline,
+    rows: Rows,
+    hudless: Option<&ID3D12Resource>,
+) -> bool {
+    use crate::host::transition;
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(run) = host.new_list() else { return false };
+    let input = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let depth_desc = unsafe { f.depth.GetDesc() };
+    let far = if f.depth_inverted { 0.0f32 } else { 1.0 };
+    let vector_rows = rows.at(f.vectors_size[1]);
+    let Some(vectors) = Upload::for_texture(&host.device, &f.vectors, f.vectors_size, vector_rows, &[]) else {
+        return false;
+    };
+    let depth_rows = rows.at(f.render[1]);
+    let depth = if depth_desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        let format = match depth_desc.Format.0 {
+            19 | 20 => 20, // R32G8X24 / D32_FLOAT_S8X24
+            39 | 40 => 40, // R32 / D32_FLOAT
+            44 | 45 => 45, // R24G8 / D24_UNORM_S8
+            53 | 55 => 55, // R16 / D16_UNORM
+            _ => return false,
+        };
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let Ok(heap) = (unsafe { host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }) else {
+            return false;
+        };
+        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        unsafe { host.device.CreateDepthStencilView(&f.depth, Some(&view), handle) };
+        let [w, h] = f.render.map(|n| n as i32);
+        let [top, bottom] = depth_rows.map(|n| n as i32);
+        let rects = [
+            windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: top },
+            windows::Win32::Foundation::RECT { left: 0, top: h - bottom, right: w, bottom: h },
+        ];
+        Some((heap, handle, rects))
+    } else {
+        None
+    };
+    let depth_upload = if depth.is_none() {
+        let pixel = match depth_desc.Format.0 {
+            39 | 41 => far.to_le_bytes().to_vec(),
+            53 | 56 => (if far == 0.0 { 0u16 } else { u16::MAX }).to_le_bytes().to_vec(),
+            54 => (if far == 0.0 { 0u16 } else { 0x3c00 }).to_le_bytes().to_vec(),
+            _ => return false,
+        };
+        let Some(upload) = Upload::for_texture(&host.device, &f.depth, f.render, depth_rows, &pixel) else {
+            return false;
+        };
+        Some(upload)
+    } else {
+        None
+    };
+    let hud_upload = if let Some(hud) = hudless {
+        let desc = unsafe { hud.GetDesc() };
+        let Ok(width) = u32::try_from(desc.Width) else { return false };
+        let size = [width, desc.Height];
+        let pixel: &[u8] = match desc.Format.0 {
+            28 | 87 => &[0, 0, 0, 255],
+            24 => &[0, 0, 0, 192],
+            10 => &[0, 0, 0, 0, 0, 0, 0, 60],
+            _ => return false,
+        };
+        let Some(upload) = Upload::for_texture(&host.device, hud, size, rows.at(desc.Height), pixel) else {
+            return false;
+        };
+        Some((hud, upload))
+    } else {
+        None
+    };
+    // SAFETY: these are layer-owned 2D copies. Their producing lists precede
+    // this list on the graphics queue. The list returns each to its tag state.
+    unsafe {
+        if let Some((_, handle, rects)) = depth.as_ref() {
+            run.list.ResourceBarrier(&[transition(&f.depth, input, D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
+            run.list.ClearDepthStencilView(*handle, D3D12_CLEAR_FLAG_DEPTH, far, 0, Some(rects));
+            run.list.ResourceBarrier(&[transition(&f.depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, input)]);
+        }
+        if let Some(upload) = depth_upload.as_ref() {
+            upload.copy(&run.list, &f.depth, input);
+        }
+        vectors.copy(&run.list, &f.vectors, input);
+        if let Some((hud, upload)) = hud_upload.as_ref() {
+            upload.copy(&run.list, hud, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+    }
+    run.close();
+    host.execute(&[&run]);
+    true
+}
+
+struct Upload {
+    buffer: ID3D12Resource,
+    layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    size: [u32; 2],
+    rows: [u32; 2],
+}
+
+impl Upload {
+    fn for_texture(
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        size: [u32; 2],
+        rows: [u32; 2],
+        pixel: &[u8],
+    ) -> Option<Self> {
+        if rows.contains(&0) {
+            return None;
+        }
+        let mut desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || u64::from(size[0]) > desc.Width
+            || size[1] > desc.Height
+        {
+            return None;
+        }
+        desc.Width = u64::from(size[0]);
+        // Use the full subresource layout so partially copied rows have
+        // exactly the pitch of the texture format, including any alignment.
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut row_count = 0;
+        let mut row_bytes = 0;
+        unsafe {
+            device.GetCopyableFootprints(
+                &desc, 0, 1, 0, Some(&mut layout), Some(&mut row_count), Some(&mut row_bytes), None,
+            );
+        }
+        if row_count != desc.Height || row_bytes == 0 { return None }
+        if !pixel.is_empty() && row_bytes != u64::from(size[0]) * pixel.len() as u64 {
+            return None;
+        }
+        layout.Footprint.Height = rows[0].max(rows[1]);
+        let total = u64::from(layout.Footprint.RowPitch) * u64::from(layout.Footprint.Height);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a CPU-writable upload buffer; the footprint fits the allocation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer,
+            ).ok()?;
+            let buffer = buffer?;
+            let mut addr = std::ptr::null_mut();
+            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut addr)).ok()?;
+            let bytes = std::slice::from_raw_parts_mut(addr.cast::<u8>(), total as usize);
+            if pixel.is_empty() {
+                bytes.fill(0);
+            } else {
+                for row in bytes.chunks_exact_mut(layout.Footprint.RowPitch as usize) {
+                    for texel in row[..row_bytes as usize].chunks_exact_mut(pixel.len()) {
+                        texel.copy_from_slice(pixel);
+                    }
+                }
+            }
+            buffer.Unmap(0, None);
+            Some(Self { buffer, layout, size, rows })
+        }
+    }
+
+    unsafe fn copy(&self, list: &ID3D12GraphicsCommandList, dest: &ID3D12Resource, state: D3D12_RESOURCE_STATES) {
+        use crate::host::transition;
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: self.layout },
+        };
+        let target = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(dest) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        unsafe {
+            if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.ResourceBarrier(&[transition(dest, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            let [w, h] = self.size;
+            for (y, count) in [(0, self.rows[0]), (h - self.rows[1], self.rows[1])] {
+                let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: count, back: 1 };
+                list.CopyTextureRegion(&target, 0, y, 0, &source, Some(&box_));
+            }
+            if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.ResourceBarrier(&[transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, state)]);
+            }
+        }
+    }
+}

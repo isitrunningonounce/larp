@@ -886,7 +886,16 @@ pub(crate) fn read_bar_rows() -> bool {
         && crate::dlssfg::asked_streamline().0 != 0
 }
 
-pub(crate) fn before_present(frame: u64, size: [u32; 2], colour: Option<bars::Readback>) {
+pub(crate) fn bar_hudless() -> bool {
+    live() && bars::active() & bars::MASK != 0 && crate::dlssfg::asked_streamline().0 != 0
+}
+
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    colour: Option<bars::Readback>,
+    shown: &ID3D12Resource,
+) {
     if !live() {
         return;
     }
@@ -914,6 +923,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], colour: Option<bars::Re
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let active = bars::active();
+    let hud = bar_hudless().then(|| crate::hudless::presented(shown)).flatten();
     let rows = colour.as_ref().and_then(bars::detect);
     let bars_changed = state.previous_bars != rows;
     let reset_enabled = active & bars::RESET != 0;
@@ -931,21 +941,34 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], colour: Option<bars::Re
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
+        let masked = active & bars::MASK != 0 && rows.is_some_and(|rows| bars::mask(f, rows, hud.as_ref()));
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
+        let mut tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::default()),
         ];
+        let mut hud_resource;
+        if let Some(hud) = hud.as_ref().filter(|_| masked) {
+            let desc = unsafe { hud.GetDesc() };
+            hud_resource = abi::Resource::texture(hud.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            tags[2] = abi::ResourceTag::new(&mut hud_resource, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized([desc.Width as u32, desc.Height]));
+        }
+        let count = if masked { 3 } else { 2 };
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
         if cut {
             bars::touched(bars::RESET);
+        }
+        if masked {
+            bars::touched(bars::MASK);
         }
         once!(
             info,
@@ -971,7 +994,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], colour: Option<bars::Re
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(Box::new((f.keep, hud)));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
