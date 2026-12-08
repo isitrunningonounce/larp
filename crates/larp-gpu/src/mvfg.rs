@@ -217,19 +217,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            pipelines.push(make_pipeline(device, &root, pass)?);
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
@@ -245,6 +233,22 @@ impl Shared {
             })
         }
     }
+}
+
+fn make_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize) -> Result<ID3D12PipelineState, String> {
+    let source = format!("#define PASS {pass}\n{SOURCE}");
+    let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    let pso = unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
+    Ok(pso)
 }
 
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
@@ -602,6 +606,32 @@ pub(crate) fn interface(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Result<(), String> {
+    record_interface(list, picture, hudless, outputs, size, format, None)
+}
+
+/// Make the optional subtitle UI plane; the native interface path above
+/// keeps its own shader and never compiles this pass.
+pub(crate) fn ui_plane(
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    hudless: &ID3D12Resource,
+    output: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    band: [u32; 2],
+) -> Result<(), String> {
+    record_interface(list, picture, hudless, std::slice::from_ref(output), size, format, Some(band))
+}
+
+fn record_interface(
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    hudless: &ID3D12Resource,
+    outputs: &[ID3D12Resource],
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    ui_band: Option<[u32; 2]>,
+) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let shared = shared(device)?;
@@ -620,7 +650,14 @@ pub(crate) fn interface(
     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= F_HDR;
     }
-    let constants = Constants { osz: size, flags, ..Default::default() };
+    static UI: OnceLock<Result<ID3D12PipelineState, String>> = OnceLock::new();
+    let (pipeline, output_format) = if ui_band.is_some() {
+        let pipeline = UI.get_or_init(|| make_pipeline(device, &shared.root, 8)).as_ref().map_err(Clone::clone)?;
+        (pipeline, unsafe { outputs[0].GetDesc() }.Format)
+    } else {
+        (&shared.pipelines[INTERFACE], write_format(format))
+    };
+    let constants = Constants { osz: size, flags, rsz: ui_band.unwrap_or_default(), ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -632,7 +669,7 @@ pub(crate) fn interface(
         },
     };
     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: write_format(format),
+        Format: output_format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
@@ -662,7 +699,7 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
-        list.SetPipelineState(&shared.pipelines[INTERFACE]);
+        list.SetPipelineState(pipeline);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
         for table in tables {
             list.SetComputeRootDescriptorTable(1, table);

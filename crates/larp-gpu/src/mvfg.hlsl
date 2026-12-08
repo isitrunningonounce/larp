@@ -499,4 +499,20 @@ bool near_edge(bool inA_, int2 q, float zP)
     if (w > 0.0)
         outImg[p] = lerp(outImg[p], shown, w);
 }
+#elif PASS == 8 // ---------------- premultiplied UI from a late composite ----------------
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= osz))
+        return;
+    if (id.y < rsz.x || id.y >= rsz.y)
+    {
+        outImg[id.xy] = 0.0;
+        return;
+    }
+    const float3 shown = frameA.Load(int3(id.xy, 0)).rgb;
+    const float3 bare = frameB.Load(int3(id.xy, 0)).rgb;
+    // Binary coverage places the exact final pixel over the generated
+    // scene. Unchanged pixels remain transparent.
+    outImg[id.xy] = any(abs(shown - bare) > 0.00001) ? float4(shown, 1.0) : 0.0;
+}
 #endif

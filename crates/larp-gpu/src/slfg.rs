@@ -848,6 +848,8 @@ struct State {
     previous_bars: Option<bars::Rows>,
     cinematic: bool,
     hud_tagged: bool,
+    ui_tagged: bool,
+    ui_texture: Option<ID3D12Resource>,
     restore_tagged: bool,
 }
 
@@ -887,12 +889,12 @@ pub(crate) fn bar_status() -> (&'static str, [u64; 4]) {
     bars::summary()
 }
 
-pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 1])> {
+pub(crate) fn subtitle_status() -> Option<(&'static str, [u64; 2])> {
     subs::summary()
 }
 
 pub(crate) fn early_hudless() -> bool {
-    live() && subs::active() & subs::EARLY != 0 && crate::dlssfg::asked_streamline().0 != 0
+    live() && subs::active() & (subs::EARLY | subs::UI) != 0 && crate::dlssfg::asked_streamline().0 != 0
 }
 
 pub(crate) fn read_bar_rows() -> bool {
@@ -908,7 +910,7 @@ pub(crate) fn before_present(
     frame: u64,
     size: [u32; 2],
     colour: Option<bars::Readback>,
-    shown: &ID3D12Resource,
+    shown: &crate::resource::HostTexture,
 ) {
     if !live() {
         return;
@@ -938,7 +940,7 @@ pub(crate) fn before_present(
     let active = bars::active();
     let early = early_hudless();
     let (hud, early_hud) = if bar_hudless() || early {
-        crate::hudless::presented_with_meta(shown, early)
+        crate::hudless::presented_with_meta(&shown.texture, early)
     } else {
         (None, false)
     };
@@ -964,6 +966,14 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
+        let subtitle = subs::active();
+        let ui = if subtitle & subs::UI != 0 && early_hud {
+            hud.as_ref().and_then(|hud| subs::ui_plane(
+                shown, hud, bars::tag_extent(rows, size), size, &mut state.ui_texture,
+            ))
+        } else {
+            None
+        };
         let masked = active & bars::MASK != 0 && rows.is_some_and(|rows| bars::mask(f, rows, hud.as_ref()));
         let crop = rows.filter(|_| active & bars::EXTENT != 0);
         let extent = |size| bars::tag_extent(crop, size);
@@ -976,6 +986,7 @@ pub(crate) fn before_present(
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, vectors_extent),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::default()),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, 0, colour_extent),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::default()),
         ];
         let mut hud_resource;
         let tag_hud = hud.as_ref().filter(|_| masked || crop.is_some() || early_hud);
@@ -989,7 +1000,16 @@ pub(crate) fn before_present(
                 &mut hud_resource, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, hud_extent,
             );
         }
-        let count = if restore.is_some() || state.restore_tagged {
+        let mut ui_resource;
+        if let Some(ui) = ui.as_ref() {
+            ui_resource = abi::Resource::texture(ui.as_raw(), INPUT_STATE);
+            tags[4] = abi::ResourceTag::new(
+                &mut ui_resource, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, colour_extent,
+            );
+        }
+        let count = if ui.is_some() || state.ui_tagged {
+            5
+        } else if restore.is_some() || state.restore_tagged {
             4
         } else if tag_hud.is_some() || state.hud_tagged {
             3
@@ -1004,8 +1024,12 @@ pub(crate) fn before_present(
             return false;
         }
         state.hud_tagged = tag_hud.is_some();
-        if early_hud && state.hud_tagged {
+        if early_hud && state.hud_tagged && subtitle & subs::EARLY != 0 {
             subs::touched(subs::EARLY);
+        }
+        state.ui_tagged = ui.is_some();
+        if state.ui_tagged {
+            subs::touched(subs::UI);
         }
         state.restore_tagged = restore.is_some();
         if state.restore_tagged {
@@ -1037,21 +1061,23 @@ pub(crate) fn before_present(
         );
         true
     });
-    if !tagged && (state.on || state.hud_tagged || state.restore_tagged) {
+    if !tagged && (state.on || state.hud_tagged || state.restore_tagged || state.ui_tagged) {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [
             abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER,
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
         ]
         .map(|kind| {
             let backbuffer = kind == abi::BUFFER_BACKBUFFER;
             let lifecycle = if backbuffer { 0 } else { abi::VALID_UNTIL_PRESENT };
             abi::ResourceTag::new(std::ptr::null_mut(), kind, lifecycle, abi::Extent::sized(size))
         });
-        let count = if state.restore_tagged { 4 } else if state.hud_tagged { 3 } else { 2 };
+        let count = if state.ui_tagged { 5 } else if state.restore_tagged { 4 } else if state.hud_tagged { 3 } else { 2 };
         // SAFETY: null tags reset the inputs and the colour subrect, if used.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
         if code == 0 {
             state.hud_tagged = false;
+            state.ui_tagged = false;
             state.restore_tagged = false;
         }
     }
