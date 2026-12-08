@@ -73,7 +73,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -217,7 +217,9 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    let portable = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"];
+    let quiet = ["ray-query-quiet", "heap-2097152/ray-query-quiet", "nvidia-od/ray-query-quiet", "nvidia-od/heap-2097152/ray-query-quiet"];
+    for sub in portable.into_iter().chain(quiet.into_iter().filter(|_| !ray_query_counts())) {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -542,6 +544,38 @@ fn compact(
         .collect()
 }
 
+/// Restore the original position and facing counters for a diagnostic run.
+pub(crate) fn ray_query_counts() -> bool {
+    static COUNTS: OnceLock<bool> = OnceLock::new();
+    *COUNTS.get_or_init(|| std::env::var_os("LARP_RAY_QUERY_COUNTS").is_some_and(|value| value == "1"))
+}
+
+fn quiet_ray_queries(file: &mut File, refused: &mut u64) {
+    if ray_query_counts() {
+        return;
+    }
+    let Some((folder, name)) = file.path.parent().zip(file.path.file_name()) else { return };
+    let Some(mut quiet) = load_variant(&folder.join("ray-query-quiet").join(name), file, "quiet ray query", refused) else { return };
+    let mut actual = quiet.bindings.clone();
+    actual.sort_unstable();
+    let mut expected = file.bindings.clone();
+    expected.sort_unstable();
+    if actual != expected {
+        let slot = u32::from(SLOT_RT_COUNTS);
+        expected.retain(|b| !(b.kind == 7 && b.space == 1 && b.lower == slot && b.upper == slot));
+    }
+    if actual != expected {
+        *refused += 1;
+        tracing::warn!(file = %quiet.path.display(), "quiet ray query replacement changed game bindings");
+        return;
+    }
+    // Keep the installed file's location for the normal variant lookup.
+    quiet.path.clone_from(&file.path);
+    quiet.wide = file.wide.take();
+    quiet.od = file.od.take();
+    *file = quiet;
+}
+
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
@@ -562,6 +596,16 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(wide) = &mut file.wide {
+            quiet_ray_queries(wide, refused);
+        }
+        if let Some(od) = &mut file.od {
+            if let Some(wide) = &mut od.wide {
+                quiet_ray_queries(wide, refused);
+            }
+            quiet_ray_queries(od, refused);
+        }
+        quiet_ray_queries(file, refused);
     }
 }
 

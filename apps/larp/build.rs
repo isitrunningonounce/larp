@@ -112,6 +112,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    include: Option<&Path>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -120,6 +121,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if let Some(include) = include {
+        command.arg("-I").arg(include);
     }
     let run = command
         .arg(from)
@@ -131,6 +135,20 @@ fn compile(
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// The replacement's position and facing counters have only a diagnostic reader.
+fn without_ray_query_counts(source: &str) -> Option<String> {
+    let vbuffer = source.lines().take(6).any(|line| {
+        line.contains("compute: RaytraceVBuffer_") && line.contains("ShaderBinning")
+    });
+    if !vbuffer || !source.contains("void rt_count(uint i, bool lanes)") {
+        return None;
+    }
+    let quiet: String = source.split_inclusive('\n')
+        .filter(|line| !line.trim_start().starts_with("rt_count("))
+        .collect();
+    (quiet != source).then_some(quiet)
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -165,7 +183,8 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut quiet_outputs = std::collections::BTreeSet::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -191,6 +210,15 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let quiet = without_ray_query_counts(&source).map(|quiet| {
+            let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR")).join("ray-query-quiet");
+            std::fs::create_dir_all(&dir).unwrap();
+            let generated = dir.join(format!("{name}.hlsl"));
+            if std::fs::read_to_string(&generated).ok().as_deref() != Some(&quiet) {
+                std::fs::write(&generated, quiet).unwrap();
+            }
+            generated
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
@@ -204,11 +232,20 @@ fn replacements() {
         .collect();
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            if let Some(generated) = &quiet {
+                let folder = dir.join("ray-query-quiet");
+                std::fs::create_dir_all(&folder).unwrap();
+                let to = folder.join(format!("{name}.dxil"));
+                quiet_outputs.insert(to.clone());
+                if !modified(&to).is_some_and(|made| Some(made) >= modified(generated) && Some(made) >= include) {
+                    jobs.push((generated.clone(), to, profile, heap_size, opt_flag, true));
+                }
+            }
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.clone(), to, profile, heap_size, opt_flag, false));
         }
     }
     if !jobs.is_empty() {
@@ -224,10 +261,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(ref from, ref to, profile, heap_size, opt_flag, generated)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, generated.then_some(sources.as_path())) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -239,4 +276,13 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let folder = out.join(sub).join("ray-query-quiet");
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "dxil") && !quiet_outputs.contains(&path) {
+                std::fs::remove_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            }
+        }
+    }
 }
