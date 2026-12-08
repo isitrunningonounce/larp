@@ -843,7 +843,7 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
-pub const DEFAULT_DYNAMIC_TARGET: u32 = 80;
+pub const DEFAULT_DYNAMIC_TARGET: u32 = 60;
 static DYNAMIC_TARGET: AtomicU32 = AtomicU32::new(DEFAULT_DYNAMIC_TARGET);
 
 pub fn ask_dynamic_target(fps: u32) {
@@ -1192,7 +1192,7 @@ mod tests {
         let dynamic = dlssg_options(true, 5, Some(DEFAULT_DYNAMIC_TARGET));
         assert_eq!(dynamic.mode, abi::DLSSG_DYNAMIC);
         assert_eq!(dynamic.num_frames_to_generate, 1);
-        assert_eq!(dynamic.dynamic_target_frame_rate, 80.0);
+        assert_eq!(dynamic.dynamic_target_frame_rate, 60.0);
 
         let refresh = dlssg_options(true, 5, Some(0));
         assert_eq!(refresh.mode, abi::DLSSG_DYNAMIC);
